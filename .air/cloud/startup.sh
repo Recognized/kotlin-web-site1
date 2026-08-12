@@ -25,12 +25,14 @@ log() { echo "[startup] $*"; }
 die() { echo "[startup] FATAL: $*" >&2; exit 1; }
 
 _ps="$(ps -ax -o args= 2>/dev/null || true)"
-if grep -q 'dind.sh air-workspace-start.sh' <<<"$_ps"; then WARMUP=; else WARMUP=1; fi
-log "mode: ${WARMUP:+WARMUP}${WARMUP:-TASK}  repo: $REPO_DIR"
+if grep -q 'dind.sh air-workspace-start.sh' <<<"$_ps"; then WARMUP=; MODE=TASK; else WARMUP=1; MODE=WARMUP; fi
+log "mode: ${MODE}  repo: $REPO_DIR"
 
 # ---------------------------------------------------------------------------
 # Node.js — the repo pins v$NODE_VERSION in .nvmrc; the base image ships a newer
 # Node, so install the pinned one in userspace (sudo is password-gated here).
+# The tarball is unpacked into the nvm layout so `nvm use` also finds it, but nvm
+# itself is not used: sourcing nvm.sh aborts under `set -u`.
 # ---------------------------------------------------------------------------
 install_node() {
   if [ -x "$NODE_ROOT/bin/node" ]; then
@@ -38,27 +40,19 @@ install_node() {
     return 0
   fi
 
-  export NVM_DIR="$HOME/.nvm"
-  mkdir -p "$NVM_DIR"
+  local arch tarball
+  case "$(uname -m)" in
+    x86_64)  arch=x64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) die "unsupported architecture $(uname -m) for a Node tarball install" ;;
+  esac
+  # .tar.gz, not .tar.xz — the base image has no xz binary.
+  tarball="node-v${NODE_VERSION}-linux-${arch}.tar.gz"
 
-  if [ -s /usr/local/nvm/nvm.sh ]; then
-    log "Installing Node v${NODE_VERSION} via nvm into $NVM_DIR ..."
-    # shellcheck disable=SC1091
-    . /usr/local/nvm/nvm.sh
-    nvm install "$NODE_VERSION"
-  else
-    local arch tarball
-    case "$(uname -m)" in
-      x86_64)  arch=x64 ;;
-      aarch64|arm64) arch=arm64 ;;
-      *) die "unsupported architecture $(uname -m) for a Node tarball install" ;;
-    esac
-    tarball="node-v${NODE_VERSION}-linux-${arch}.tar.xz"
-    log "nvm not present; downloading https://nodejs.org/dist/v${NODE_VERSION}/${tarball} ..."
-    mkdir -p "$NODE_ROOT"
-    curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/${tarball}" \
-      | tar -xJ -C "$NODE_ROOT" --strip-components=1
-  fi
+  log "Downloading https://nodejs.org/dist/v${NODE_VERSION}/${tarball} ..."
+  mkdir -p "$NODE_ROOT"
+  curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/${tarball}" \
+    | tar -xz -C "$NODE_ROOT" --strip-components=1
 
   [ -x "$NODE_ROOT/bin/node" ] || die "Node v${NODE_VERSION} install did not produce $NODE_ROOT/bin/node"
   log "Node v${NODE_VERSION} installed"
@@ -103,8 +97,14 @@ if [ -z "${WEBTEAM_UI_NPM_TOKEN:-}" ]; then
        Generate personal token)."
 fi
 
+# Note: the @webteam registry 307-redirects tarballs to s3.eu-west-1.amazonaws.com, so
+# both hosts must be reachable. Downloads go through the egress proxy and can be flaky,
+# hence the retry.
 log "Installing JS dependencies (yarn install --frozen-lockfile) ..."
-yarn install --frozen-lockfile
+if ! yarn install --frozen-lockfile --network-timeout 600000; then
+  log "yarn install failed; retrying once with reduced network concurrency ..."
+  yarn install --frozen-lockfile --network-timeout 600000 --network-concurrency 4
+fi
 log "JS dependencies installed"
 
 # YAML -> JSON data consumed by the Next.js pages (public/data is gitignored).
