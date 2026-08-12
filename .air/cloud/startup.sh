@@ -112,24 +112,25 @@ log "Generating page data (yarn generate-data) ..."
 yarn generate-data
 log "Page data generated"
 
-# Playwright browser for `yarn test` / `yarn test:e2e`. Cached in the snapshot so the
-# first real task does not pay the download. System libs are already in the base image;
-# --with-deps is skipped because it needs sudo.
-log "Installing the Playwright chromium browser ..."
-if yarn playwright install chromium; then
-  log "Playwright chromium ready"
-else
-  log "WARNING: playwright browser download failed; run 'yarn playwright install chromium' before e2e tests"
-fi
+# Playwright images for scripts/run-e2e-tests.sh (docker-compose-e2e.yml). A locally
+# downloaded Playwright browser cannot run here — chrome needs libnspr4/libnss3 and
+# `playwright install --with-deps` requires sudo, which is password-gated — so the
+# repo's Docker path is the working one. Pre-pull the images into the snapshot.
+log "Pre-pulling the e2e Docker images (this is cached in the snapshot) ..."
+for image in "mcr.microsoft.com/playwright:v1.57.0-noble" "nginx:stable-alpine"; do
+  if docker image inspect "$image" >/dev/null 2>&1; then
+    log "  $image already present"
+  elif docker pull -q "$image"; then
+    log "  pulled $image"
+  else
+    log "  WARNING: could not pull $image — scripts/run-e2e-tests.sh will pull it on first run"
+  fi
+done
 
-# Prime the Next.js build cache (.next) — the documented first-start step, and it makes
-# the dev server's first compile far faster in the user's task.
-log "Priming the Next.js build cache (yarn next-build-static) ..."
-if yarn next-build-static; then
-  log "Next.js build cache primed"
-else
-  log "WARNING: next build failed; the dev server may still work — see the log above"
-fi
+# NOTE: `yarn next-build-static` (and `yarn build`) cannot complete in a plain clone:
+# pages/grammar.tsx requires grammar.xml, a TeamCity artifact of the BuildKotlinGrammar
+# build that is gitignored. The dev server tolerates its absence (getStaticProps returns
+# empty data when NODE_ENV=development), so the dev server is what gets started here.
 
 # ---------------------------------------------------------------------------
 # Runtime: the Next.js dev server. Only bytes on disk survive into the snapshot,
@@ -190,10 +191,23 @@ healthcheck() {
   done
 }
 
+# Compile a few representative routes so the dev server's on-demand build cache
+# (.next/cache) is populated in the snapshot instead of on the user's first page load.
+prewarm_routes() {
+  log "Pre-compiling common routes to warm the dev build cache ..."
+  for route in / /community/ /education/ /docs/home.html; do
+    local code
+    code="$(curl -s --noproxy '*' --max-time 300 -o /dev/null -w '%{http_code}' \
+              "http://127.0.0.1:${DEV_PORT}${route}" || true)"
+    log "  ${route} -> HTTP ${code:-none}"
+  done
+}
+
 start_dev_server
 
 if [ -n "${WARMUP:-}" ]; then
   healthcheck
+  prewarm_routes
   log "WARMUP complete — environment verified"
 else
   log "TASK boot complete — dev server starting in the background on port ${DEV_PORT} (log: ${DEV_LOG})"
